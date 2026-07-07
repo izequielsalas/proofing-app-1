@@ -46,20 +46,40 @@ export function AuthProvider({ children }) {
         return;
       }
 
-      // Fallback: search by email (handles legacy users created before UID-as-docID)
-      const emailSnapshot = await getDocs(query(
-        collection(db, 'users'),
-        where('email', '==', user.email.toLowerCase())
-      ));
+      // Fallback: search by email (handles legacy users created before UID-as-docID).
+      // Isolated in its own try/catch because this query can be *denied* by
+      // security rules — most commonly during the signup race, when
+      // onAuthStateChanged fires before the user doc has been written. A denial
+      // is inconclusive (denied != "no account"), so it must not sign the user
+      // out ('no_profile') or surface the hard 'error' screen; the follow-up
+      // refreshUserProfile() call will settle the real state a moment later.
+      let fallbackDenied = false;
+      try {
+        const emailSnapshot = await getDocs(query(
+          collection(db, 'users'),
+          where('email', '==', user.email.toLowerCase())
+        ));
 
-      if (!emailSnapshot.empty) {
-        const profile = emailSnapshot.docs[0];
-        setUserProfile({ id: profile.id, ...profile.data() });
+        if (!emailSnapshot.empty) {
+          const profile = emailSnapshot.docs[0];
+          setUserProfile({ id: profile.id, ...profile.data() });
+          setLoading(false);
+          return;
+        }
+      } catch (fallbackError) {
+        fallbackDenied = true;
+        console.warn('Email-fallback lookup inconclusive:', fallbackError.code || fallbackError.message);
+      }
+
+      if (fallbackDenied) {
+        // Inconclusive: leave the profile-loading state in place (ProtectedRoute
+        // shows a spinner) without booting the user or flashing an error. Do not
+        // overwrite a profile a concurrent lookup may have already set.
         setLoading(false);
         return;
       }
 
-      // No profile found — account not recognized
+      // Fallback ran and was genuinely empty — account not recognized.
       console.warn('⚠️ No profile found for authenticated user:', user.email);
       setFirestoreError('no_profile');
       setLoading(false);
