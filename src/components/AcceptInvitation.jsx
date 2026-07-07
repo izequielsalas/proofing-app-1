@@ -98,7 +98,7 @@ export default function AcceptInvitation() {
 
     if (!invitation) { setError('Invalid invitation'); return; }
     if (password !== confirmPassword) { setError('Passwords do not match'); return; }
-    if (password.length < 6) { setError('Password must be at least 6 characters'); return; }
+    if (password.length < 8) { setError('Password must be at least 8 characters'); return; }
 
     setLoading(true);
     setError('');
@@ -299,7 +299,7 @@ export default function AcceptInvitation() {
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 required
-                minLength={6}
+                minLength={8}
                 className="mt-1 block w-full rounded-md border-gray-300 shadow-sm px-3 py-2"
               />
             </div>

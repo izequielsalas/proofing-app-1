@@ -41,7 +41,7 @@ export const sendProofReadyEmail = async (clientEmail, clientName, projectTitle)
     const result = await sendNotification({
       clientEmail,
       clientName,
-      projectTitle,
+      proofTitle: projectTitle,
       loginUrl: `${window.location.origin}/auth`
     });
     
@@ -50,20 +50,6 @@ export const sendProofReadyEmail = async (clientEmail, clientName, projectTitle)
   } catch (error) {
     console.error('Error sending proof notification:', error);
     throw error;
-  }
-};
-
-// ✨ New helper function to check if a client should receive immediate proof notifications
-export const shouldSendProofNotification = async (clientId) => {
-  try {
-    // This could be called from the frontend before manual proof notifications
-    const checkStatus = httpsCallable(functions, 'checkClientStatus');
-    const result = await checkStatus({ clientId });
-    
-    return result.data.status === 'active';
-  } catch (error) {
-    console.error('Error checking client status:', error);
-    return false; // Default to not sending if we can't determine status
   }
 };
 
