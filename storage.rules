@@ -3,42 +3,31 @@ rules_version = '2';
 // =============================================================================
 // Cloud Storage Security Rules — Cesar Graphics Proofing App
 //
-//   • proofFiles/     — uploaded proof artifacts. Any signed-in user may read
-//                       (the viewer lists the folder); only admin/designer may
-//                       upload. The PDF-thumbnail Cloud Function writes via the
-//                       Admin SDK and bypasses these rules.
-//   • thumbnailFiles/ — generated thumbnails. The function calls makePublic(),
-//                       so these are world-readable regardless; no client write.
+// Faithful, version-controlled copy of the rules currently DEPLOYED on the
+// `proofingapp1` bucket (pulled from the live Firebase Rules API). No behavior
+// change here — deploying this file matches what is already live.
 //
-//   ⚠️ Validate with the Firebase emulator before `firebase deploy`.
+// Recommended follow-up hardening (NOT applied here, so this stays a clean
+// mirror of production — validate before changing):
+//   • proofFiles write is currently allowed to ANY authenticated user. Only
+//     admin/designer actually upload, so it could be tightened with a Firestore
+//     role lookup.
+//   • thumbnailFiles write is allowed to any authenticated user, but the images
+//     are world-readable and only ever written by the Admin-SDK thumbnail
+//     function (which bypasses rules), so client write could be set to `false`.
 // =============================================================================
 
 service firebase.storage {
   match /b/{bucket}/o {
-
-    function isSignedIn() {
-      return request.auth != null;
+    match /proofFiles/{fileName} {
+      allow read: if request.auth != null;
+      allow write: if request.auth != null
+                   && request.resource.size <= 24 * 1024 * 1024
+                   && request.resource.contentType == 'application/pdf';
     }
-
-    function isStaff() {
-      return isSignedIn()
-        && firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.role
-             in ['admin', 'designer'];
-    }
-
-    match /proofFiles/{fileName=**} {
-      allow read:  if isSignedIn();
-      allow write: if isStaff();
-    }
-
-    match /thumbnailFiles/{fileName=**} {
-      allow read:  if true;   // made public by the thumbnail function anyway
-      allow write: if false;  // written server-side only
-    }
-
-    // Deny everything else.
-    match /{allPaths=**} {
-      allow read, write: if false;
+    match /thumbnailFiles/{fileName} {
+      allow read: if true;
+      allow write: if request.auth != null;
     }
   }
 }

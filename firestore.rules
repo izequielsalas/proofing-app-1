@@ -3,140 +3,215 @@ rules_version = '2';
 // =============================================================================
 // Firestore Security Rules — Cesar Graphics Proofing App
 //
-// Threat model this file is defending against:
-//   • A signed-in user promoting themselves to admin/designer (privilege
-//     escalation) by writing their own users/{uid} document.
-//   • A client reading or modifying proofs that don't belong to them.
-//   • Anonymous callers writing proofs / users / invitations.
+// This file is the version-controlled copy of the rules that are DEPLOYED on
+// the `proofingapp1` project (pulled from the live Firebase Rules API), with
+// one security fix applied — see the "SECURITY FIX" note on the users/{userId}
+// create rule below.
 //
-// NOTE ON PRIVILEGED SERVER PATHS:
-//   The `createStaffUser`, `deleteUserCompletely`, and `transferProofOwnership`
-//   Cloud Functions use the Firebase Admin SDK, which bypasses these rules
-//   entirely. Staff accounts (admin/designer/production) are therefore created
-//   server-side and do NOT need a client-writable path here.
-//
-//   ⚠️ These rules must be validated against the app's real flows with the
-//   Firebase emulator before `firebase deploy`. See the summary notes for the
-//   specific flows to exercise.
+// Privileged Cloud Functions (createStaffUser, deleteUserCompletely,
+// transferProofOwnership) use the Admin SDK and bypass every rule here.
 // =============================================================================
 
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // ---- helpers -----------------------------------------------------------
-    function isSignedIn() {
+    function isAuthenticated() {
       return request.auth != null;
     }
 
-    function selfUserData() {
-      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
-    }
-
-    function hasProfile() {
-      return isSignedIn()
-        && exists(/databases/$(database)/documents/users/$(request.auth.uid));
-    }
-
-    function myRole() {
-      return hasProfile() ? selfUserData().role : null;
-    }
-
     function isAdmin() {
-      return myRole() == 'admin';
+      return isAuthenticated() &&
+             exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+             get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin';
     }
 
-    // admin or designer
-    function isStaff() {
-      return myRole() in ['admin', 'designer'];
+    function isDesigner() {
+      return isAuthenticated() &&
+             exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+             get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'designer';
     }
 
-    // admin, designer, or production (everyone with back-office access)
-    function isInternal() {
-      return myRole() in ['admin', 'designer', 'production'];
+    function isClient() {
+      return isAuthenticated() &&
+             exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+             get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'client';
     }
 
-    function myEmail() {
-      return isSignedIn() ? request.auth.token.email.lower() : '';
+    function isProduction() {
+      return isAuthenticated() &&
+             exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+             get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'production';
     }
 
-    // ---- users -------------------------------------------------------------
+    function getProductionDepartment() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.department;
+    }
+
+    function canAssignProofs() {
+      return isAdmin() || isDesigner();
+    }
+
     match /users/{userId} {
-      // A user can read their own profile; internal staff can read anyone's
-      // (needed for dashboards, client lists, and proof assignment).
-      allow get:  if isSignedIn() && (request.auth.uid == userId || isInternal());
-      allow list: if isInternal();
+      allow read: if resource.data.status == 'invited';
+      allow read: if isAuthenticated() && request.auth.uid == userId;
+      allow read: if isAdmin();
+      allow read: if (isAdmin() || isDesigner()) && resource.data.role == 'client';
 
-      // Self-service signup / invitation acceptance may ONLY create the user's
-      // own document, and ONLY as a non-privileged 'client'. This is the key
-      // anti-privilege-escalation rule: a user cannot mint themselves an admin
-      // or designer profile. Staff are provisioned via the createStaffUser
-      // Cloud Function (Admin SDK, bypasses these rules).
-      allow create: if isSignedIn()
-        && request.auth.uid == userId
-        && request.resource.data.uid == userId
-        && request.resource.data.role == 'client';
+      // ── SECURITY FIX ──────────────────────────────────────────────────────
+      // Self-service account creation is restricted to the 'client' role.
+      // Previously this rule placed NO constraint on `role`, so any signed-in
+      // user could create their own users/{uid} document with role:'admin' and
+      // seize full admin access. Staff (admin/designer/production) are created
+      // server-side by the createStaffUser Cloud Function, which uses the Admin
+      // SDK and is unaffected by this constraint.
+      allow create: if isAuthenticated() &&
+                       request.auth.uid == userId &&
+                       request.resource.data.uid == request.auth.uid &&
+                       request.resource.data.role == 'client';
 
-      // Admins can update any user. A user may update their own profile but may
-      // NOT change their role, permissions, active status, or email.
-      allow update: if isSignedIn() && (
-        isAdmin() ||
-        (
-          request.auth.uid == userId
-          && request.resource.data.role == resource.data.role
-          && request.resource.data.permissions == resource.data.permissions
-          && request.resource.data.isActive == resource.data.isActive
-          && request.resource.data.email == resource.data.email
-        )
-      );
+      allow create: if isAdmin() &&
+                       request.resource.data.role == 'client' &&
+                       request.resource.data.status == 'invited' &&
+                       request.resource.data.invitedBy == request.auth.uid;
 
-      allow delete: if isAdmin();
+      allow create: if isDesigner() &&
+                       request.resource.data.role == 'client' &&
+                       request.resource.data.status == 'invited' &&
+                       request.resource.data.invitedBy == request.auth.uid;
+
+      // Activating an invited account may flip status to 'active' but must NOT
+      // change the role — otherwise it becomes a two-step escalation around the
+      // create rule above (create as client+invited, then escalate on activate).
+      allow update: if isAuthenticated() &&
+                       resource.data.status == 'invited' &&
+                       request.resource.data.status == 'active' &&
+                       request.auth.uid == userId &&
+                       request.resource.data.role == resource.data.role;
+
+      allow update: if isAdmin();
+
+      allow update: if isAuthenticated() &&
+                       request.auth.uid == userId &&
+                       !request.resource.data.diff(resource.data).affectedKeys()
+                         .hasAny(['role', 'permissions', 'isActive']);
+
+      // Legacy invitation "mark processed" step. Also role-locked so it can't
+      // be abused as an escalation path on an invited doc.
+      allow update: if isAuthenticated() &&
+                       resource.data.status == 'invited' &&
+                       request.resource.data.status == 'processed' &&
+                       request.resource.data.role == resource.data.role;
+
+      allow delete: if isAdmin() && request.auth.uid != userId;
     }
 
-    // ---- proofs ------------------------------------------------------------
-    match /proofs/{proofId} {
-      // Internal staff see everything; a client sees only proofs assigned to
-      // them (clientId == their uid, set during invitation transfer).
-      allow read: if isSignedIn() && (
-        isInternal() || resource.data.clientId == request.auth.uid
-      );
-
-      // Only admin/designer upload proofs.
-      allow create: if isStaff();
-
-      // Internal staff can update any proof (status, QC, revisions). A client
-      // can update only their own proof (approve / reject / comment).
-      allow update: if isSignedIn() && (
-        isInternal() || resource.data.clientId == request.auth.uid
-      );
-
-      // Only admins delete proofs.
-      allow delete: if isAdmin();
-    }
-
-    // ---- invitations -------------------------------------------------------
     match /invitations/{invitationId} {
-      // The invitation-acceptance page looks up invitations BEFORE the user has
-      // an account, so read must be open. This exposes pending invitation
-      // metadata (email, role) to anonymous callers — an accepted tradeoff of
-      // the current client-side flow. A hardened design would move this lookup
-      // behind a Cloud Function.
-      allow read: if true;
-
-      // Only staff create invitations.
-      allow create: if isStaff();
-
-      // Staff can update any invitation; the invited person may mark their own
-      // invitation completed once signed in (email must match).
-      allow update: if isStaff()
-        || (isSignedIn() && myEmail() == resource.data.email.lower());
-
-      // Only staff delete invitations.
-      allow delete: if isStaff();
+      allow read: if resource.data.status == 'pending';
+      allow read: if canAssignProofs();
+      allow create: if canAssignProofs();
+      allow update, delete: if isAdmin();
+      allow update: if isDesigner() && resource.data.invitedBy == request.auth.uid;
+      allow update: if isAuthenticated() &&
+                       resource.data.email == request.auth.token.email &&
+                       request.resource.data.status == 'completed';
     }
 
-    // Deny everything not explicitly matched above.
-    match /{document=**} {
-      allow read, write: if false;
+    match /proofs/{proofId} {
+      // Admin — full access
+      allow read: if isAdmin();
+
+      // Designer — can read all proofs
+      allow read: if isDesigner();
+
+      // Client — own proofs + revision chains
+      allow read: if isClient() &&
+                     (resource.data.clientId == request.auth.uid ||
+                      request.auth.uid in resource.data.get('assignedTo', []));
+
+      allow read: if isClient() &&
+                     resource.data.revisionChainId != null &&
+                     exists(/databases/$(database)/documents/proofs/$(resource.data.revisionChainId)) &&
+                     get(/databases/$(database)/documents/proofs/$(resource.data.revisionChainId)).data.clientId == request.auth.uid;
+
+      // Production — read proofs tagged with their department
+      allow read: if isProduction() &&
+                     resource.data.tags != null &&
+                     getProductionDepartment() in resource.data.tags;
+
+      // Production — read revision chain proofs for proofs they can access
+      allow read: if isProduction() &&
+                     resource.data.revisionChainId != null &&
+                     exists(/databases/$(database)/documents/proofs/$(resource.data.revisionChainId)) &&
+                     get(/databases/$(database)/documents/proofs/$(resource.data.revisionChainId)).data.tags != null &&
+                     getProductionDepartment() in get(/databases/$(database)/documents/proofs/$(resource.data.revisionChainId)).data.tags;
+
+      // Create — admin or designer only
+      allow create: if (isAdmin() || isDesigner()) &&
+                       isAuthenticated() &&
+                       request.resource.data.uploadedBy == request.auth.uid;
+
+      // Update — admin full access
+      allow update: if isAdmin();
+
+      // Update — client can approve/decline/comment on own proofs
+      allow update: if isAuthenticated() &&
+                       request.resource.data.clientId == request.auth.uid;
+
+      allow update: if isClient() &&
+                       (resource.data.clientId == request.auth.uid ||
+                        request.auth.uid in resource.data.get('assignedTo', [])) &&
+                       request.resource.data.diff(resource.data).affectedKeys()
+                         .hasOnly(['status', 'comments', 'clientFeedback', 'updatedAt', 'notes_list']);
+
+      // Update — designer can edit metadata on ANY proof
+      allow update: if isDesigner() &&
+                       !request.resource.data.diff(resource.data).affectedKeys()
+                         .hasAny(['status', 'comments', 'clientFeedback']);
+
+      // Update — designer can change status on ANY proof, to ANY status.
+      allow update: if isDesigner() &&
+                       request.resource.data.diff(resource.data).affectedKeys()
+                        .hasOnly(['status', 'updatedAt', 'comments', 'updatedByRole', 'qcAddedAt', 'qcAcknowledged', 'productionColumn', 'notes_list', 'skipClientEmail', 'archived', 'archivedAt', 'completedAt']);
+
+      // Update — production can update column on their department's proofs
+      allow update: if isProduction() &&
+                     resource.data.tags != null &&
+                     getProductionDepartment() in resource.data.tags &&
+                     request.resource.data.diff(resource.data).affectedKeys()
+                       .hasOnly(['productionColumn', 'productionStartedAt', 'updatedAt', 'notes_list', 'updatedByRole']);
+
+      // Update — production can move proof to QC
+      allow update: if isProduction() &&
+                     resource.data.tags != null &&
+                     getProductionDepartment() in resource.data.tags &&
+                     request.resource.data.diff(resource.data).affectedKeys()
+                       .hasOnly(['status', 'qcAddedAt', 'qcAcknowledged', 'updatedAt', 'updatedByRole']) &&
+                     request.resource.data.status == 'in_quality_control';
+
+      // Delete — admin only, or uploader on pending proofs
+      allow delete: if isAdmin();
+
+      allow delete: if isAuthenticated() &&
+                       resource.data.uploadedBy == request.auth.uid &&
+                       resource.data.status == 'pending';
+    }
+
+    match /settings/{setting} {
+      allow read: if isAuthenticated();
+      allow write: if isAdmin();
+    }
+
+    match /settings/departments {
+      allow read: if isAuthenticated();
+      allow write: if isAuthenticated();
+    }
+
+    match /analytics/{document=**} {
+      allow read, write: if isAdmin();
+    }
+
+    match /logs/{document=**} {
+      allow read, write: if isAdmin();
     }
   }
 }
