@@ -1,4 +1,4 @@
-const { onCall, onRequest } = require("firebase-functions/v2/https");
+const { onCall, onRequest, HttpsError } = require("firebase-functions/v2/https");
 const { onDocumentCreated, onDocumentUpdated } = require("firebase-functions/v2/firestore");
 const { onObjectFinalized } = require("firebase-functions/v2/storage");
 const { onSchedule } = require("firebase-functions/v2/scheduler");
@@ -24,21 +24,61 @@ const REMINDER_1_HOURS = 24;  // First reminder after 24 hours
 const REMINDER_2_HOURS = 72;  // Second reminder after 72 hours
 
 // =============================================================================
+// HELPERS
+// =============================================================================
+
+// Escape user-supplied values before interpolating them into email HTML so a
+// malicious proof title / client name / comment can't inject markup or links.
+const escapeHtml = (value) => {
+  if (value === null || value === undefined) return '';
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+};
+
+// Look up the calling user's role. Throws if not authenticated.
+const getCallerRole = async (request) => {
+  if (!request.auth) {
+    throw new HttpsError('unauthenticated', 'You must be signed in to perform this action.');
+  }
+  const snap = await db.collection('users').doc(request.auth.uid).get();
+  return snap.exists ? snap.data().role : null;
+};
+
+const assertAdmin = async (request) => {
+  const role = await getCallerRole(request);
+  if (role !== 'admin') {
+    throw new HttpsError('permission-denied', 'Only admins can perform this action.');
+  }
+};
+
+const assertStaff = async (request) => {
+  const role = await getCallerRole(request);
+  if (role !== 'admin' && role !== 'designer') {
+    throw new HttpsError('permission-denied', 'Only staff can perform this action.');
+  }
+};
+
+// =============================================================================
 // EMAIL TEMPLATES
 // =============================================================================
 
 const getSimpleInvitationTemplate = (data) => {
   const {
-    clientName,
-    inviterEmail,
-    inviteUrl,
     hasPendingProofs,
     proofCount,
     proofs = []
   } = data;
 
+  const clientName = escapeHtml(data.clientName);
+  const inviterEmail = escapeHtml(data.inviterEmail);
+  const inviteUrl = escapeHtml(data.inviteUrl);
+
   const proofsList = hasPendingProofs && proofs.length > 0
-    ? proofs.map(proof => `• ${proof.title || 'Untitled Proof'}`).join('<br>')
+    ? proofs.map(proof => `• ${escapeHtml(proof.title || 'Untitled Proof')}`).join('<br>')
     : '';
 
   return `<!DOCTYPE html>
@@ -77,7 +117,9 @@ const getSimpleInvitationTemplate = (data) => {
 };
 
 const getSimpleProofNotificationTemplate = (data) => {
-  const { clientName, title, loginUrl } = data;
+  const { loginUrl } = data;
+  const clientName = escapeHtml(data.clientName);
+  const title = escapeHtml(data.title);
 
   return `<!DOCTYPE html>
 <html>
@@ -110,7 +152,9 @@ const getSimpleProofNotificationTemplate = (data) => {
 };
 
 const getSimpleProductionStatusTemplate = (data) => {
-  const { clientName, title, status, loginUrl } = data;
+  const { status, loginUrl } = data;
+  const clientName = escapeHtml(data.clientName);
+  const title = escapeHtml(data.title);
 
   const statusMessages = {
     in_production: {
@@ -164,7 +208,9 @@ const getSimpleProductionStatusTemplate = (data) => {
 };
 
 const getProofReminderTemplate = (data) => {
-  const { clientName, title, loginUrl, reminderNumber } = data;
+  const { loginUrl, reminderNumber } = data;
+  const clientName = escapeHtml(data.clientName);
+  const title = escapeHtml(data.title);
 
   const isSecondReminder = reminderNumber === 2;
 
@@ -209,15 +255,17 @@ const getProofReminderTemplate = (data) => {
 exports.sendClientInvitation = onCall(
   { secrets: [resendApiKey] },
   async (request) => {
+    await assertStaff(request);
+
     const { clientEmail, clientName, inviterEmail, inviteUrl } = request.data;
 
     if (!clientEmail || !clientName || !inviteUrl) {
-      throw new Error('Missing required fields');
+      throw new HttpsError('invalid-argument', 'Missing required fields');
     }
 
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
     if (!emailRegex.test(clientEmail)) {
-      throw new Error('Invalid email address format');
+      throw new HttpsError('invalid-argument', 'Invalid email address format');
     }
 
     try {
@@ -263,7 +311,7 @@ exports.sendClientInvitation = onCall(
 
     } catch (error) {
       console.error('❌ Error sending invitation:', error);
-      throw new Error(`Failed to send invitation: ${error.message}`);
+      throw new HttpsError('internal', 'Failed to send invitation.');
     }
   }
 );
@@ -271,10 +319,12 @@ exports.sendClientInvitation = onCall(
 exports.sendProofNotification = onCall(
   { secrets: [resendApiKey] },
   async (request) => {
+    await assertStaff(request);
+
     const { clientEmail, clientName, proofTitle } = request.data;
 
     if (!clientEmail || !proofTitle) {
-      throw new Error('Missing required fields');
+      throw new HttpsError('invalid-argument', 'Missing required fields');
     }
 
     try {
@@ -302,16 +352,45 @@ exports.sendProofNotification = onCall(
 
     } catch (error) {
       console.error('❌ Error sending proof notification:', error);
-      throw new Error(`Failed to send notification: ${error.message}`);
+      throw new HttpsError('internal', 'Failed to send notification.');
     }
   }
 );
 
 exports.transferProofOwnership = onCall(async (request) => {
+  if (!request.auth) {
+    throw new HttpsError('unauthenticated', 'You must be signed in to claim your proofs.');
+  }
+
   const { invitationId, userId } = request.data;
 
   if (!invitationId || !userId) {
-    throw new Error('Missing invitationId or userId');
+    throw new HttpsError('invalid-argument', 'Missing invitationId or userId');
+  }
+
+  // A caller may only transfer proofs onto their own account.
+  if (userId !== request.auth.uid) {
+    throw new HttpsError('permission-denied', 'You can only claim proofs for your own account.');
+  }
+
+  // Verify the invitation actually belongs to the caller's email address.
+  // Without this, any signed-in user could pass someone else's invitationId
+  // and steal that person's proofs.
+  const callerEmail = (request.auth.token.email || '').toLowerCase();
+  if (!callerEmail) {
+    throw new HttpsError('permission-denied', 'Your account has no verified email.');
+  }
+
+  let invitationDoc = await db.collection('invitations').doc(invitationId).get();
+  if (!invitationDoc.exists) {
+    invitationDoc = await db.collection('users').doc(invitationId).get();
+  }
+  if (!invitationDoc.exists) {
+    throw new HttpsError('not-found', 'Invitation not found.');
+  }
+  const invitationEmail = (invitationDoc.data().email || '').toLowerCase();
+  if (invitationEmail !== callerEmail) {
+    throw new HttpsError('permission-denied', 'This invitation does not belong to you.');
   }
 
   try {
@@ -336,15 +415,18 @@ exports.transferProofOwnership = onCall(async (request) => {
     };
 
   } catch (error) {
+    if (error instanceof HttpsError) throw error;
     console.error('❌ Error transferring proofs:', error);
-    throw new Error(`Failed to transfer proofs: ${error.message}`);
+    throw new HttpsError('internal', 'Failed to transfer proofs.');
   }
 });
 
 exports.deleteUserCompletely = onCall(async (request) => {
+  await assertAdmin(request);
+
   const { userId } = request.data;
 
-  if (!userId) throw new Error('Missing userId');
+  if (!userId) throw new HttpsError('invalid-argument', 'Missing userId');
 
   try {
     await db.collection('users').doc(userId).delete();
@@ -369,31 +451,25 @@ exports.deleteUserCompletely = onCall(async (request) => {
     };
 
   } catch (error) {
+    if (error instanceof HttpsError) throw error;
     console.error('❌ Error deleting user:', error);
-    throw new Error(`Failed to delete user: ${error.message}`);
+    throw new HttpsError('internal', 'Failed to delete user.');
   }
 });
 
 exports.createStaffUser = onCall(async (request) => {
-  if (!request.auth) {
-    throw new Error('unauthenticated: Must be logged in.');
-  }
-
-  const callerDoc = await db.collection('users').doc(request.auth.uid).get();
-  if (!callerDoc.exists || callerDoc.data().role !== 'admin') {
-    throw new Error('permission-denied: Only admins can create staff accounts.');
-  }
+  await assertAdmin(request);
 
   const { displayName, email, password, role, department } = request.data;
 
   if (!displayName || !email || !password || !role) {
-    throw new Error('invalid-argument: displayName, email, password, and role are required.');
+    throw new HttpsError('invalid-argument', 'displayName, email, password, and role are required.');
   }
   if (!['admin', 'designer', 'production'].includes(role)) {
-    throw new Error('invalid-argument: Role must be admin, designer, or production.');
+    throw new HttpsError('invalid-argument', 'Role must be admin, designer, or production.');
   }
   if (password.length < 8) {
-    throw new Error('invalid-argument: Password must be at least 8 characters.');
+    throw new HttpsError('invalid-argument', 'Password must be at least 8 characters.');
   }
 
   const ROLE_PERMISSIONS = {
@@ -426,14 +502,15 @@ exports.createStaffUser = onCall(async (request) => {
     return { success: true, uid: userRecord.uid };
 
   } catch (err) {
+    if (err instanceof HttpsError) throw err;
     console.error('createStaffUser error:', err);
     if (err.code === 'auth/email-already-exists') {
-      throw new Error('already-exists: An account with this email already exists.');
+      throw new HttpsError('already-exists', 'An account with this email already exists.');
     }
     if (err.code === 'auth/invalid-email') {
-      throw new Error('invalid-argument: Invalid email address.');
+      throw new HttpsError('invalid-argument', 'Invalid email address.');
     }
-    throw new Error(err.message || 'Failed to create account.');
+    throw new HttpsError('internal', 'Failed to create account.');
   }
 });
 
@@ -458,10 +535,10 @@ exports.handleNewProof = onDocumentCreated(
         subject: `New Proof Uploaded: ${proof.title}`,
         html: `
           <h2>New Proof Uploaded</h2>
-          <p><strong>Title:</strong> ${proof.title}</p>
-          <p><strong>Client:</strong> ${proof.clientName || 'N/A'} (${proof.clientEmail || 'N/A'})</p>
-          <p><strong>Uploaded by:</strong> ${proof.uploadedBy || 'Unknown'}</p>
-          <p><strong>Status:</strong> ${proof.status}</p>
+          <p><strong>Title:</strong> ${escapeHtml(proof.title)}</p>
+          <p><strong>Client:</strong> ${escapeHtml(proof.clientName || 'N/A')} (${escapeHtml(proof.clientEmail || 'N/A')})</p>
+          <p><strong>Uploaded by:</strong> ${escapeHtml(proof.uploadedBy || 'Unknown')}</p>
+          <p><strong>Status:</strong> ${escapeHtml(proof.status)}</p>
           <p><strong>View:</strong> <a href="${FRONTEND_URL}">Open Dashboard</a></p>
         `,
         text: `New proof uploaded: ${proof.title}. View at ${FRONTEND_URL}`
@@ -539,11 +616,11 @@ exports.handleProofStatusChange = onDocumentUpdated(
           subject: `Proof Status Update: ${afterData.title}`,
           html: `
             <h2>Proof Status Changed</h2>
-            <p><strong>Proof:</strong> ${afterData.title}</p>
-            <p><strong>Client:</strong> ${afterData.clientName || 'N/A'}</p>
-            <p><strong>Status:</strong> ${beforeData.status} → ${status}</p>
+            <p><strong>Proof:</strong> ${escapeHtml(afterData.title)}</p>
+            <p><strong>Client:</strong> ${escapeHtml(afterData.clientName || 'N/A')}</p>
+            <p><strong>Status:</strong> ${escapeHtml(beforeData.status)} → ${escapeHtml(status)}</p>
             ${skipClientEmail ? `<p><strong>Note:</strong> Manually corrected via status override — client was not notified.</p>` : ''}
-            ${afterData.comments ? `<p><strong>Comments:</strong> ${afterData.comments}</p>` : ''}
+            ${afterData.comments ? `<p><strong>Comments:</strong> ${escapeHtml(afterData.comments)}</p>` : ''}
             <p><strong>View:</strong> <a href="${FRONTEND_URL}">Open Dashboard</a></p>
           `,
           text: `Proof "${afterData.title}" status changed to ${status}. View at ${FRONTEND_URL}`
@@ -616,10 +693,12 @@ exports.sendPendingProofReminders = onSchedule(
     try {
       const resend = new Resend(resendApiKey.value());
 
-      // Fetch all pending proofs that have a client email
+      // Fetch all pending proofs. We filter out those without a client email
+      // in the loop below — a Firestore '!=' filter would also silently drop
+      // documents that are missing the clientEmail field entirely, and it
+      // requires a composite index.
       const snapshot = await db.collection('proofs')
         .where('status', '==', 'pending')
-        .where('clientEmail', '!=', '')
         .get();
 
       if (snapshot.empty) {
@@ -635,6 +714,9 @@ exports.sendPendingProofReminders = onSchedule(
       for (const docSnap of snapshot.docs) {
         const proof = docSnap.data();
         const proofId = docSnap.id;
+
+        // Skip proofs with no client email to remind
+        if (!proof.clientEmail) { skipped++; continue; }
 
         // Skip if no createdAt
         if (!proof.createdAt) { skipped++; continue; }

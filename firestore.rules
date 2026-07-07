@@ -1,0 +1,142 @@
+rules_version = '2';
+
+// =============================================================================
+// Firestore Security Rules — Cesar Graphics Proofing App
+//
+// Threat model this file is defending against:
+//   • A signed-in user promoting themselves to admin/designer (privilege
+//     escalation) by writing their own users/{uid} document.
+//   • A client reading or modifying proofs that don't belong to them.
+//   • Anonymous callers writing proofs / users / invitations.
+//
+// NOTE ON PRIVILEGED SERVER PATHS:
+//   The `createStaffUser`, `deleteUserCompletely`, and `transferProofOwnership`
+//   Cloud Functions use the Firebase Admin SDK, which bypasses these rules
+//   entirely. Staff accounts (admin/designer/production) are therefore created
+//   server-side and do NOT need a client-writable path here.
+//
+//   ⚠️ These rules must be validated against the app's real flows with the
+//   Firebase emulator before `firebase deploy`. See the summary notes for the
+//   specific flows to exercise.
+// =============================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---- helpers -----------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function selfUserData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function hasProfile() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function myRole() {
+      return hasProfile() ? selfUserData().role : null;
+    }
+
+    function isAdmin() {
+      return myRole() == 'admin';
+    }
+
+    // admin or designer
+    function isStaff() {
+      return myRole() in ['admin', 'designer'];
+    }
+
+    // admin, designer, or production (everyone with back-office access)
+    function isInternal() {
+      return myRole() in ['admin', 'designer', 'production'];
+    }
+
+    function myEmail() {
+      return isSignedIn() ? request.auth.token.email.lower() : '';
+    }
+
+    // ---- users -------------------------------------------------------------
+    match /users/{userId} {
+      // A user can read their own profile; internal staff can read anyone's
+      // (needed for dashboards, client lists, and proof assignment).
+      allow get:  if isSignedIn() && (request.auth.uid == userId || isInternal());
+      allow list: if isInternal();
+
+      // Self-service signup / invitation acceptance may ONLY create the user's
+      // own document, and ONLY as a non-privileged 'client'. This is the key
+      // anti-privilege-escalation rule: a user cannot mint themselves an admin
+      // or designer profile. Staff are provisioned via the createStaffUser
+      // Cloud Function (Admin SDK, bypasses these rules).
+      allow create: if isSignedIn()
+        && request.auth.uid == userId
+        && request.resource.data.uid == userId
+        && request.resource.data.role == 'client';
+
+      // Admins can update any user. A user may update their own profile but may
+      // NOT change their role, permissions, active status, or email.
+      allow update: if isSignedIn() && (
+        isAdmin() ||
+        (
+          request.auth.uid == userId
+          && request.resource.data.role == resource.data.role
+          && request.resource.data.permissions == resource.data.permissions
+          && request.resource.data.isActive == resource.data.isActive
+          && request.resource.data.email == resource.data.email
+        )
+      );
+
+      allow delete: if isAdmin();
+    }
+
+    // ---- proofs ------------------------------------------------------------
+    match /proofs/{proofId} {
+      // Internal staff see everything; a client sees only proofs assigned to
+      // them (clientId == their uid, set during invitation transfer).
+      allow read: if isSignedIn() && (
+        isInternal() || resource.data.clientId == request.auth.uid
+      );
+
+      // Only admin/designer upload proofs.
+      allow create: if isStaff();
+
+      // Internal staff can update any proof (status, QC, revisions). A client
+      // can update only their own proof (approve / reject / comment).
+      allow update: if isSignedIn() && (
+        isInternal() || resource.data.clientId == request.auth.uid
+      );
+
+      // Only admins delete proofs.
+      allow delete: if isAdmin();
+    }
+
+    // ---- invitations -------------------------------------------------------
+    match /invitations/{invitationId} {
+      // The invitation-acceptance page looks up invitations BEFORE the user has
+      // an account, so read must be open. This exposes pending invitation
+      // metadata (email, role) to anonymous callers — an accepted tradeoff of
+      // the current client-side flow. A hardened design would move this lookup
+      // behind a Cloud Function.
+      allow read: if true;
+
+      // Only staff create invitations.
+      allow create: if isStaff();
+
+      // Staff can update any invitation; the invited person may mark their own
+      // invitation completed once signed in (email must match).
+      allow update: if isStaff()
+        || (isSignedIn() && myEmail() == resource.data.email.lower());
+
+      // Only staff delete invitations.
+      allow delete: if isStaff();
+    }
+
+    // Deny everything not explicitly matched above.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
